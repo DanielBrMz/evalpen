@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "evalpen"
+version = "0.0.1"
+description = "LLM evaluation you can trust: compare prompts, catch hallucinations, and calibrate your LLM judge. From your coding agent, CLI, Python or CI."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Emmanuelle Ruimy" }]
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0,<3",
+]
+keywords = ["llm", "evaluation", "llm-as-a-judge", "mcp", "prompt-engineering", "hallucination"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/Emmrui/evalpen"
+Issues = "https://github.com/Emmrui/evalpen/issues"
+
+[project.scripts]
+evalpen = "evalpen.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/evalpen"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
