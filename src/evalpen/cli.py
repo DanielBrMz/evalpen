@@ -10,6 +10,7 @@ from collections import Counter
 from evalpen import __version__
 from evalpen.align import DEFAULT_TARGET_KAPPA, align_judge, load_examples
 from evalpen.calibrate import calibrate_judge_file
+from evalpen.compare import DEFAULT_CRITERIA, compare_prompts, load_cases
 from evalpen.faithfulness import check_faithfulness, read_text_arg
 from evalpen.judge import Judge, read_rubric
 from evalpen.llm import LLMError, get_llm
@@ -70,6 +71,24 @@ def main(argv: list[str] | None = None) -> int:
     gr.add_argument("--judge-file", default="judge.json", help="Judge saved by `evalpen align`.")
     gr.add_argument("--judge", help="Use another model than the one saved in the judge file.")
     gr.add_argument("--out", help="Write the graded items here as JSONL (default: print a summary only).")
+
+    cmp = sub.add_parser("compare", help="Is prompt (or model) B really better than A?")
+    cmp.add_argument("file", help="JSONL test cases: input, optional id and context. "
+                     "Cases with output_a and output_b are compared as-is.")
+    cmp.add_argument("--a", help="Prompt A: a file path or the text. Use {input} and {context} as placeholders, "
+                     "or give a system prompt.")
+    cmp.add_argument("--b", help="Prompt B. Defaults to prompt A (to compare two models).")
+    cmp.add_argument("--model", help="Model that runs the prompts, as provider:model.")
+    cmp.add_argument("--model-b", help="Model for B. Defaults to --model (to compare two prompts).")
+    cmp.add_argument("--criteria", help="What 'better' means: a file path or the text. "
+                     "Defaults to the rubric of --judge-file, or a general quality criterion.")
+    cmp.add_argument("--judge-file", help="A judge saved by `evalpen align`: its rubric and model are used.")
+    cmp.add_argument("--judge", help="Judge model as provider:model. Defaults to the judge file, then EVALPEN_JUDGE.")
+    cmp.add_argument("--label-a", default="A", help="Name for A in the report (e.g. prod).")
+    cmp.add_argument("--label-b", default="B", help="Name for B in the report (e.g. candidate).")
+    cmp.add_argument("--out", help="Write every pair (outputs, winner, reason) here as JSONL.")
+    cmp.add_argument("--fail-if-worse", action="store_true",
+                     help="Exit with code 1 if A is significantly better than B (a regression), for CI.")
 
     mcp_cmd = sub.add_parser("mcp", help="Run the EvalPen MCP server (stdio by default).")
     mcp_cmd.add_argument(
@@ -150,6 +169,33 @@ def main(argv: list[str] | None = None) -> int:
                 for item, v in zip(items, verdicts):
                     f.write(json.dumps({**item, "judge": v.label, "judge_reason": v.reason}, ensure_ascii=False) + "\n")
             print(f"Wrote {args.out}")
+        return 0
+
+    if args.command == "compare":
+        try:
+            saved = Judge.load(args.judge_file, llm=get_llm(args.judge) if args.judge else None) if args.judge_file else None
+            judge_llm = saved.llm if saved else get_llm(args.judge)
+            criteria = read_rubric(args.criteria) if args.criteria else (saved.rubric if saved else DEFAULT_CRITERIA)
+            report = compare_prompts(
+                load_cases(args.file),
+                judge_llm,
+                prompt_a=read_rubric(args.a) if args.a else None,
+                prompt_b=read_rubric(args.b) if args.b else None,
+                model=get_llm(args.model) if args.model else None,
+                model_b=get_llm(args.model_b) if args.model_b else None,
+                criteria=criteria,
+                label_a=args.label_a,
+                label_b=args.label_b,
+            )
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(report.to_markdown())
+        if args.out:
+            report.write_jsonl(args.out)
+            print(f"\nWrote every pair to {args.out}")
+        if args.fail_if_worse and report.verdict == "A":
+            return 1
         return 0
 
     if args.command == "mcp":

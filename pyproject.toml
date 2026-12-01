@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "evalpen"
-version = "0.0.4"
+version = "0.0.5"
 description = "LLM evaluation you can trust: compare prompts, catch hallucinations, and calibrate your LLM judge. From your coding agent, CLI, Python or CI."
 readme = "README.md"
 license = "MIT"
