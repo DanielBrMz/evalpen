@@ -8,7 +8,7 @@ EvalPen is a Python library for LLM evaluation, with four ways in: an MCP server
 > "Is this answer supported by these documents?"
 > "Here are 30 hand-labeled examples. Can I trust my judge?"
 
-> ⚠️ Work in progress. Name and API may change before v0.1.
+> Early version (0.1). Tested with fake models so far: feedback from real use is very welcome.
 
 ## Why
 
@@ -26,7 +26,7 @@ EvalPen makes evaluation a one-sentence ask, and every report states how reliabl
 | `compare_prompts` | Is prompt (or model) B really better than A? Order-swapped pairwise judging, confidence interval, regressions | available |
 | `check_faithfulness` | Splits an answer into atomic claims and checks each against the source documents | available |
 | `calibrate_judge` | Measures judge vs. human agreement (raw agreement, Cohen's kappa, disagreements) | available |
-| `create_eval_set` | Builds a varied test set (JSONL) from logs or a task description | planned |
+| `create_eval_set` | Builds a varied test set from your logs (no LLM) or from a description of the app | available |
 
 ## How it works
 
@@ -37,7 +37,21 @@ EvalPen makes evaluation a one-sentence ask, and every report states how reliabl
 
 ## Try it now
 
-Four tools work today: **judge alignment**, **prompt comparison**, **hallucination check** and **judge calibration**.
+Five tools work today: **test set creation**, **judge alignment**, **prompt comparison**, **hallucination check** and **judge calibration**.
+
+### Build a test set
+
+From your own logs (preferred): EvalPen removes duplicates and picks the most varied inputs, so 30 cases cover 30 situations instead of 30 versions of the most common question. No LLM, free, deterministic.
+
+```bash
+uvx evalpen eval-set --from-logs logs.jsonl --n 30 --out cases.jsonl
+```
+
+From a description, when you have no logs yet: an LLM lists realistic scenarios (typical, edge cases, ambiguous, should refuse, tries to trick) and writes cases for each, with what a good answer must do. Review synthetic cases before trusting them.
+
+```bash
+uvx evalpen eval-set --describe "Support chatbot for a home internet provider" --n 30 --model anthropic:<model-id>
+```
 
 ### Align your judge with your own labels
 
@@ -82,7 +96,7 @@ uvx evalpen compare cases.jsonl \
 ```
 
 ```
-v2 wins 31 of 44 decisive comparisons (70%, 95% CI 56–82%): **v2 is better** (sign test p = 0.009)
+v2 wins 31 of 44 decisive comparisons (70%, 95% CI 56–82%): **v2 is better** (sign test p = 0.010)
 
 - v2 better: 31
 - v1 better: 13
@@ -168,6 +182,12 @@ claude mcp add evalpen -e EVALPEN_JUDGE=anthropic:<model-id> -e ANTHROPIC_API_KE
 
 Then ask: *"Check whether this answer is supported by these documents."*
 
+## No install: the EvalPen skill
+
+For people who use Claude in the browser rather than Claude Code, `skills/evalpen/` packages the same methods as a skill: claim-by-claim faithfulness, order-swapped comparison, calibration and alignment with a holdout, test set building. Claude acts as the judge and a small bundled script computes every statistic. Add the folder as a skill in Claude, then ask, for example, *"Compare these two prompts on these cases with the EvalPen method."*
+
+Trade-off: with the skill the judge is always Claude and nothing is cached, so results are less reproducible than with the MCP server or CLI.
+
 ## Self-host for your team
 
 Companies can run EvalPen inside their own cloud and add it to Claude as a remote MCP connector. Data never leaves the company: EvalPen only talks to the judge model you configure (typically your internal LLM gateway).
@@ -252,13 +272,13 @@ All logic lives in the core library. The CLI, MCP server, skill and CI check are
 - [x] Core library + CLI + MCP server skeleton
 - [x] `calibrate_judge` + Cohen's kappa (v0.0.1)
 - [x] `check_faithfulness` + LLM layer (Anthropic, OpenAI-compatible, Ollama) with caching (v0.0.2)
-- [ ] `create_eval_set`
+- [x] `create_eval_set` from logs or a description, and the EvalPen skill (v0.1.0)
 - [x] Hosted mode: HTTP transport, bearer auth, health check, Dockerfile (v0.0.3)
 - [x] `align_judge`: automatic rubric improvement checked on a holdout, `evalpen grade` (v0.0.4)
 - [x] `compare_prompts`: order-swapped pairwise judging, Wilson CI, sign test, `--fail-if-worse` (v0.0.5)
 - [ ] Batch evaluation tool (many answers in one call)
 - [ ] Native AWS Bedrock and Google Vertex judges
-- [ ] Skill, GitHub Action
+- [ ] GitHub Action
 - [ ] Demo dataset, GIF, tests
 - [ ] v0.1 release: PyPI + MCP registry
 

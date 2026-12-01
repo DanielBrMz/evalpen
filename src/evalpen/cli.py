@@ -11,6 +11,7 @@ from evalpen import __version__
 from evalpen.align import DEFAULT_TARGET_KAPPA, align_judge, load_examples
 from evalpen.calibrate import calibrate_judge_file
 from evalpen.compare import DEFAULT_CRITERIA, compare_prompts, load_cases
+from evalpen.eval_set import EvalSetSummary, from_description, from_logs, read_jsonl, write_jsonl
 from evalpen.faithfulness import check_faithfulness, read_text_arg
 from evalpen.judge import Judge, read_rubric
 from evalpen.llm import LLMError, get_llm
@@ -89,6 +90,16 @@ def main(argv: list[str] | None = None) -> int:
     cmp.add_argument("--out", help="Write every pair (outputs, winner, reason) here as JSONL.")
     cmp.add_argument("--fail-if-worse", action="store_true",
                      help="Exit with code 1 if A is significantly better than B (a regression), for CI.")
+
+    es = sub.add_parser("eval-set", help="Build a test set from your logs or from a description.")
+    src = es.add_mutually_exclusive_group(required=True)
+    src.add_argument("--from-logs", metavar="FILE", help="JSONL of real inputs: picks the most varied ones, no LLM.")
+    src.add_argument("--describe", metavar="TEXT", help="What the application does (file path or text): "
+                     "an LLM writes scenarios and cases.")
+    es.add_argument("--n", type=int, default=30, help="Number of cases (default 30).")
+    es.add_argument("--field", default="input", help="Log field holding the user input (default input).")
+    es.add_argument("--model", help="Model for --describe, as provider:model. Defaults to EVALPEN_JUDGE.")
+    es.add_argument("--out", default="cases.jsonl", help="Output JSONL (default cases.jsonl).")
 
     mcp_cmd = sub.add_parser("mcp", help="Run the EvalPen MCP server (stdio by default).")
     mcp_cmd.add_argument(
@@ -196,6 +207,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nWrote every pair to {args.out}")
         if args.fail_if_worse and report.verdict == "A":
             return 1
+        return 0
+
+    if args.command == "eval-set":
+        try:
+            if args.n < 1:
+                raise ValueError("--n must be at least 1")
+            if args.from_logs:
+                cases = from_logs(read_jsonl(args.from_logs), args.n, args.field)
+            else:
+                cases = from_description(read_text_arg(args.describe), args.n, get_llm(args.model))
+            write_jsonl(cases, args.out)
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(EvalSetSummary(cases).to_markdown())
+        print(f"\nWrote {args.out}")
         return 0
 
     if args.command == "mcp":

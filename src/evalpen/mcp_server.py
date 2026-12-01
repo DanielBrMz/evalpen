@@ -32,6 +32,7 @@ from evalpen.align import align_judge as _align_judge
 from evalpen.calibrate import calibrate_judge as _calibrate_rows
 from evalpen.compare import DEFAULT_CRITERIA
 from evalpen.compare import compare_prompts as _compare_prompts
+from evalpen.eval_set import EvalSetSummary, from_description, from_logs
 from evalpen.calibrate import calibrate_judge_file
 from evalpen.faithfulness import check_faithfulness as _check_faithfulness
 from evalpen.llm import LLMError, get_llm
@@ -47,7 +48,8 @@ mcp = MCPServer(
         "answer that its sources do not support (hallucinations). Use calibrate_judge "
         "to check whether an LLM judge agrees with human labels, align_judge to "
         "improve a judge's rubric until it does, and compare_prompts to check whether "
-        "a prompt or model change is really an improvement."
+        "a prompt or model change is really an improvement. Use create_eval_set first "
+        "when there is no test set yet."
     ),
 )
 
@@ -193,6 +195,44 @@ def compare_prompts(
             label_a=label_a,
             label_b=label_b,
         ).to_markdown()
+    except (LLMError, ValueError) as err:
+        return f"Error: {err}"
+
+
+@mcp.tool()
+def create_eval_set(
+    n: int = 30,
+    description: str | None = None,
+    logs: list[dict] | None = None,
+    field: str = "input",
+    model: str | None = None,
+) -> str:
+    """Build a test set for an LLM application, ready for compare_prompts or align_judge.
+
+    Give EITHER real logs (preferred: the most varied inputs are picked, no LLM
+    is used) OR a description of the application (an LLM lists realistic
+    scenarios, including edge cases and misuse, then writes cases for each).
+
+    Args:
+        n: Number of test cases wanted (default 30).
+        description: What the application does and who uses it.
+        logs: Records from production, e.g. [{"input": "...", "context": "..."}].
+        field: Name of the field holding the user input in the logs (default "input").
+        model: Model for the description mode, as "provider:model". Defaults to EVALPEN_JUDGE.
+
+    Returns the cases as JSON lines, after a short summary. Save them to a .jsonl file.
+    """
+    try:
+        if n < 1:
+            return "Error: n must be at least 1"
+        if logs:
+            cases = from_logs(logs, n, field)
+        elif description:
+            cases = from_description(description, n, get_llm(_judge_spec(model)))
+        else:
+            return "Error: give either logs or a description"
+        body = "\n".join(json.dumps(c, ensure_ascii=False) for c in cases)
+        return f"{EvalSetSummary(cases).to_markdown()}\n\nCases (JSONL):\n```jsonl\n{body}\n```"
     except (LLMError, ValueError) as err:
         return f"Error: {err}"
 
