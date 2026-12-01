@@ -1,0 +1,1 @@
+Pass si la réponse est polie et utile pour le client. Fail sinon.
