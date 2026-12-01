@@ -30,6 +30,8 @@ from evalpen import __version__
 from evalpen.align import DEFAULT_TARGET_KAPPA
 from evalpen.align import align_judge as _align_judge
 from evalpen.calibrate import calibrate_judge as _calibrate_rows
+from evalpen.compare import DEFAULT_CRITERIA
+from evalpen.compare import compare_prompts as _compare_prompts
 from evalpen.calibrate import calibrate_judge_file
 from evalpen.faithfulness import check_faithfulness as _check_faithfulness
 from evalpen.llm import LLMError, get_llm
@@ -43,8 +45,9 @@ mcp = MCPServer(
     instructions=(
         "EvalPen evaluates LLM outputs. Use check_faithfulness to find claims in an "
         "answer that its sources do not support (hallucinations). Use calibrate_judge "
-        "to check whether an LLM judge agrees with human labels, and align_judge to "
-        "improve a judge's rubric until it does."
+        "to check whether an LLM judge agrees with human labels, align_judge to "
+        "improve a judge's rubric until it does, and compare_prompts to check whether "
+        "a prompt or model change is really an improvement."
     ),
 )
 
@@ -141,6 +144,54 @@ def align_judge(
         llm = get_llm(_judge_spec(judge))
         return _align_judge(
             examples, rubric, labels, llm, target_kappa=target_kappa, max_rounds=max_rounds
+        ).to_markdown()
+    except (LLMError, ValueError) as err:
+        return f"Error: {err}"
+
+
+@mcp.tool()
+def compare_prompts(
+    cases: list[dict],
+    prompt_a: str | None = None,
+    prompt_b: str | None = None,
+    model: str | None = None,
+    model_b: str | None = None,
+    criteria: str | None = None,
+    judge: str | None = None,
+    label_a: str = "A",
+    label_b: str = "B",
+) -> str:
+    """Tell whether prompt (or model) B is really better than A, on test cases.
+
+    Both versions answer every case; a judge compares each pair twice with the
+    order swapped (a verdict that flips counts as a tie). The report gives B's
+    win rate with a 95% confidence interval, a sign test, and the cases where A
+    still beats B. Use it before shipping a prompt or model change.
+
+    Args:
+        cases: Test cases, each with "input" and optionally "id" and "context".
+            To compare existing answers instead (e.g. exported from production),
+            give each case "output_a" and "output_b" and omit the prompts.
+        prompt_a: Prompt A. Use {input} and {context} as placeholders, or pass a
+            system prompt and the case input becomes the user message.
+        prompt_b: Prompt B. Defaults to prompt_a, to compare two models.
+        model: Model that runs the prompts, as "provider:model".
+        model_b: Model for B. Defaults to model, to compare two prompts.
+        criteria: What "better" means for this task. Be specific.
+        judge: Judge model as "provider:model". Defaults to the server's EVALPEN_JUDGE.
+        label_a, label_b: Names for A and B in the report (e.g. "prod", "candidate").
+    """
+    try:
+        return _compare_prompts(
+            cases,
+            get_llm(_judge_spec(judge)),
+            prompt_a=prompt_a,
+            prompt_b=prompt_b,
+            model=get_llm(model) if model else None,
+            model_b=get_llm(model_b) if model_b else None,
+            criteria=criteria or DEFAULT_CRITERIA,
+            label_a=label_a,
+            label_b=label_b,
         ).to_markdown()
     except (LLMError, ValueError) as err:
         return f"Error: {err}"

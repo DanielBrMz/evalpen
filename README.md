@@ -20,26 +20,13 @@ EvalPen makes evaluation a one-sentence ask, and every report states how reliabl
 
 ## Tools
 
-| Tool | What it does |
-| --- | --- |
-| `create_eval_set` | Builds a varied test set (JSONL) from logs or a task description |
-| `compare_prompts` | Pairwise comparison of two prompts: win rate, confidence interval, regressions with explanations |
-| `check_faithfulness` | Splits an answer into atomic claims and checks each against the source documents |
-| `calibrate_judge` | Measures judge vs. human agreement (raw agreement, Cohen's kappa, position bias) |
-
-## Example report
-
-```
-Prompt v2 wins 34/50 (68%, 95% CI: 54–80%)
-Judge: kappa = 0.78 vs. human labels (reliable)
-
-Regressions (4):
-- case_12: v2 drops the currency from the amount
-- case_27: v2 answers in English to a French question
-...
-```
-
-*(Illustrative format, not real results.)*
+| Tool | What it does | Status |
+| --- | --- | --- |
+| `align_judge` | Improves a judge's rubric until it agrees with your own labels, checked on held-out examples | available |
+| `compare_prompts` | Is prompt (or model) B really better than A? Order-swapped pairwise judging, confidence interval, regressions | available |
+| `check_faithfulness` | Splits an answer into atomic claims and checks each against the source documents | available |
+| `calibrate_judge` | Measures judge vs. human agreement (raw agreement, Cohen's kappa, disagreements) | available |
+| `create_eval_set` | Builds a varied test set (JSONL) from logs or a task description | planned |
 
 ## How it works
 
@@ -50,7 +37,7 @@ Regressions (4):
 
 ## Try it now
 
-Three tools work today: **judge alignment**, **hallucination check** and **judge calibration**.
+Four tools work today: **judge alignment**, **prompt comparison**, **hallucination check** and **judge calibration**.
 
 ### Align your judge with your own labels
 
@@ -81,6 +68,32 @@ uvx evalpen grade new_outputs.jsonl --judge-file judge.json --out graded.jsonl
 ```
 
 `judge.json` is plain JSON with the rubric in it: read it, edit it, commit it.
+
+### Compare two prompts (or two models)
+
+Both versions answer every test case. The judge compares each pair twice, swapping which answer comes first; if the verdict flips with the order, the pair counts as a tie. You get B's win rate with a 95% confidence interval and a sign test, plus the cases where A still wins.
+
+```bash
+uvx evalpen compare cases.jsonl \
+  --a prompts/v1.txt --b prompts/v2.txt \
+  --model anthropic:<model-id> \
+  --judge-file judge.json \
+  --label-a v1 --label-b v2
+```
+
+```
+v2 wins 31 of 44 decisive comparisons (70%, 95% CI 56–82%): **v2 is better** (sign test p = 0.009)
+
+- v2 better: 31
+- v1 better: 13
+- Ties: 6 (of which 2 changed verdict when the order was swapped)
+
+Cases where v1 beats v2 (look here before shipping v2):
+- case_12: v2 drops the currency from the amount
+...
+```
+
+*(Example output.)* Prompts can use `{input}` and `{context}` placeholders, or be a system prompt. Compare two models with `--model-b`, or compare existing answers (say, exported from production) by giving each case `output_a` and `output_b`. In CI, `--fail-if-worse` exits with code 1 when B is a significant regression.
 
 ### Check an answer against its sources
 
@@ -239,10 +252,10 @@ All logic lives in the core library. The CLI, MCP server, skill and CI check are
 - [x] Core library + CLI + MCP server skeleton
 - [x] `calibrate_judge` + Cohen's kappa (v0.0.1)
 - [x] `check_faithfulness` + LLM layer (Anthropic, OpenAI-compatible, Ollama) with caching (v0.0.2)
-- [ ] `compare_prompts` with position-bias control and CIs
 - [ ] `create_eval_set`
 - [x] Hosted mode: HTTP transport, bearer auth, health check, Dockerfile (v0.0.3)
 - [x] `align_judge`: automatic rubric improvement checked on a holdout, `evalpen grade` (v0.0.4)
+- [x] `compare_prompts`: order-swapped pairwise judging, Wilson CI, sign test, `--fail-if-worse` (v0.0.5)
 - [ ] Batch evaluation tool (many answers in one call)
 - [ ] Native AWS Bedrock and Google Vertex judges
 - [ ] Skill, GitHub Action
