@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from collections import Counter
 
 from evalpen import __version__
+from evalpen.align import DEFAULT_TARGET_KAPPA, align_judge, load_examples
 from evalpen.calibrate import calibrate_judge_file
+from evalpen.faithfulness import check_faithfulness, read_text_arg
+from evalpen.judge import Judge, read_rubric
+from evalpen.llm import LLMError, get_llm
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,7 +31,52 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit with code 1 if the judge is not reliable (for CI).",
     )
 
-    sub.add_parser("mcp", help="Run the EvalPen MCP server (stdio).")
+    faith = sub.add_parser(
+        "faithfulness",
+        help="Check that every claim in an answer is supported by the sources.",
+    )
+    faith.add_argument("--answer", required=True, help="Answer to check: a file path or the text itself.")
+    faith.add_argument(
+        "--sources", required=True, nargs="+", help="One or more source documents (file paths or text)."
+    )
+    faith.add_argument(
+        "--judge",
+        help="Judge model as provider:model (anthropic:..., openai:..., ollama:...). "
+        "Defaults to the EVALPEN_JUDGE env var.",
+    )
+    faith.add_argument(
+        "--fail-below",
+        type=float,
+        metavar="SCORE",
+        help="Exit with code 1 if the faithfulness score is below SCORE (0 to 1), for CI.",
+    )
+    faith.add_argument("--no-cache", action="store_true", help="Do not reuse cached LLM replies.")
+
+    al = sub.add_parser(
+        "align",
+        help="Improve a judge's rubric until it agrees with your human labels.",
+    )
+    al.add_argument("file", help="JSONL of labeled examples: output, human, and optionally id, input, context.")
+    al.add_argument("--rubric", required=True, help="Starting rubric: a file path or the text itself.")
+    al.add_argument("--labels", required=True, help="Allowed labels, comma-separated, e.g. pass,fail.")
+    al.add_argument("--judge", help="Judge model as provider:model. Defaults to EVALPEN_JUDGE.")
+    al.add_argument("--optimizer", help="Model that rewrites the rubric. Defaults to the judge model.")
+    al.add_argument("--target", type=float, default=DEFAULT_TARGET_KAPPA, help="Target holdout kappa (default 0.7).")
+    al.add_argument("--rounds", type=int, default=3, help="Maximum improvement rounds (default 3).")
+    al.add_argument("--out", default="judge.json", help="Where to save the calibrated judge (default judge.json).")
+
+    gr = sub.add_parser("grade", help="Label new outputs with a saved, calibrated judge.")
+    gr.add_argument("file", help="JSONL of items to grade: output, and optionally id, input, context.")
+    gr.add_argument("--judge-file", default="judge.json", help="Judge saved by `evalpen align`.")
+    gr.add_argument("--judge", help="Use another model than the one saved in the judge file.")
+    gr.add_argument("--out", help="Write the graded items here as JSONL (default: print a summary only).")
+
+    mcp_cmd = sub.add_parser("mcp", help="Run the EvalPen MCP server (stdio by default).")
+    mcp_cmd.add_argument(
+        "--http", action="store_true", help="Serve over HTTP for a team (hosted mode)."
+    )
+    mcp_cmd.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1).")
+    mcp_cmd.add_argument("--port", type=int, default=8000, help="HTTP port (default 8000).")
 
     args = parser.parse_args(argv)
 
@@ -40,10 +91,71 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
+    if args.command == "faithfulness":
+        try:
+            judge = get_llm(args.judge, use_cache=False if args.no_cache else None)
+            report = check_faithfulness(
+                read_text_arg(args.answer),
+                [read_text_arg(s) for s in args.sources],
+                judge,
+            )
+        except (LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(report.to_markdown())
+        if args.fail_below is not None and report.score < args.fail_below:
+            return 1
+        return 0
+
+    if args.command == "align":
+        try:
+            labels = [x.strip() for x in args.labels.split(",") if x.strip()]
+            judge_llm = get_llm(args.judge)
+            optimizer = get_llm(args.optimizer) if args.optimizer else None
+            result = align_judge(
+                load_examples(args.file), read_rubric(args.rubric), labels, judge_llm,
+                optimizer, target_kappa=args.target, max_rounds=args.rounds,
+            )
+            Judge(result.best_rubric, labels, judge_llm).save(args.out, result.calibration_summary())
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(result.to_markdown())
+        print(f"\nSaved the calibrated judge to {args.out}")
+        return 0 if result.reached_target else 1
+
+    if args.command == "grade":
+        try:
+            judge = Judge.load(args.judge_file, llm=get_llm(args.judge) if args.judge else None)
+            items = []
+            with open(args.file, encoding="utf-8") as f:
+                for i, line in enumerate(f, start=1):
+                    if line.strip():
+                        item = json.loads(line)
+                        if "output" not in item:
+                            raise ValueError(f"line {i}: missing 'output'")
+                        items.append(item)
+            verdicts = judge.judge_all(items)
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        counts = Counter(v.label for v in verdicts)
+        cal = judge.meta.get("calibration", {})
+        trust = f", calibrated holdout kappa {cal['holdout_kappa']:.2f}" if "holdout_kappa" in cal else ", NOT calibrated"
+        print(f"Graded {len(items)} items with {judge.llm.name}{trust}")
+        for label in judge.labels + [l for l in counts if l not in judge.labels]:
+            print(f"- {label}: {counts.get(label, 0)}")
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as f:
+                for item, v in zip(items, verdicts):
+                    f.write(json.dumps({**item, "judge": v.label, "judge_reason": v.reason}, ensure_ascii=False) + "\n")
+            print(f"Wrote {args.out}")
+        return 0
+
     if args.command == "mcp":
         from evalpen.mcp_server import run
 
-        run()
+        run(http=args.http, host=args.host, port=args.port)
         return 0
 
     parser.print_help()
