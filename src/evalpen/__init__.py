@@ -8,7 +8,7 @@ from evalpen.judge import Judge
 from evalpen.llm import get_llm
 from evalpen.stats import cohen_kappa, raw_agreement, wilson_interval
 
-__version__ = "0.0.5"
+__version__ = "0.1.0"
 
 __all__ = [
     "__version__",
