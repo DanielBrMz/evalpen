@@ -1,8 +1,8 @@
 # EvalPen
 
-**Know if your prompt change actually made things better, with a judge you've verified.**
+**Build an LLM judge you can trust, then use it. Open source, local, and inside your agent.**
 
-EvalPen is a Python library for LLM evaluation, with four ways in: an MCP server and skill for your coding agent (Claude Code, Cursor, or any MCP client), a CLI, a Python API and a CI check. There's no dashboard and no account. In your agent, you ask in plain language and get a report back in the conversation.
+EvalPen is a Python library for LLM evaluation, with four ways in: an MCP server for your coding agent (Claude Code, Cursor, or any MCP client), a CLI, a Python API and a CI check. There's no dashboard and no account. In your agent, you ask in plain language and get a report back in the conversation.
 
 > "Compare prompt v1 and v2 on my 50 test cases."
 > "Is this answer supported by these documents?"
@@ -48,9 +48,79 @@ Regressions (4):
 - **Confidence intervals.** Win rates come with an interval, so you don't conclude from 10 examples.
 - **Local first.** Test cases, runs and reports stay on your machine as JSONL and Markdown. LLM calls use your own API key.
 
-## Try it now (v0.0.1)
+## Try it now
 
-v0.0.1 ships the first tool: **judge calibration**. Give it a JSONL file where each line has a human label and your LLM judge's label:
+Three tools work today: **judge alignment**, **hallucination check** and **judge calibration**.
+
+### Align your judge with your own labels
+
+Label 20 to 50 examples by hand, write a first rubric, and let EvalPen improve it until the LLM judge agrees with you. Part of your examples is held out and never shown to the rewriting step, so a rubric that just memorizes your cases is rejected.
+
+```bash
+uvx evalpen align labels.jsonl \
+  --rubric "Pass if the answer helps the customer." \
+  --labels pass,fail \
+  --judge anthropic:<model-id>
+```
+
+```
+Judge alignment: holdout kappa 0.31 -> **0.78** (target 0.70 reached)
+Examples: 21 to improve the rubric, 9 held out to check it
+
+| Round | Train kappa | Holdout kappa | Kept | What changed |
+| 0 | 0.35 | 0.31 | yes | starting rubric |
+| 1 | 0.72 | 0.78 | yes | Hedged answers now fail; partial refunds count as helpful. |
+
+Saved the calibrated judge to judge.json
+```
+
+*(Example output.)* Each line of `labels.jsonl` has `output` and `human`, plus optional `id`, `input` and `context`. Then grade new outputs with the calibrated judge:
+
+```bash
+uvx evalpen grade new_outputs.jsonl --judge-file judge.json --out graded.jsonl
+```
+
+`judge.json` is plain JSON with the rubric in it: read it, edit it, commit it.
+
+### Check an answer against its sources
+
+EvalPen splits the answer into atomic claims, then checks each one against the sources only: supported, contradicted, or unverifiable.
+
+```bash
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, or run Ollama locally for free
+uvx evalpen faithfulness \
+  --answer answer.txt \
+  --sources doc1.md doc2.md \
+  --judge anthropic:<model-id>
+```
+
+```
+Faithfulness: **67%** of 3 claims supported by the sources (judge: anthropic:<model-id>)
+
+- Supported: 2
+- Contradicted: 0
+- Unverifiable: 1
+
+Not found in the sources (possible hallucinations):
+- Gustave Eiffel designed it alone.
+  - No source names the designer.
+```
+
+*(Example output.)* `--answer` and `--sources` take file paths or plain text. Add `--fail-below 0.9` to fail a CI job when too many claims are unsupported.
+
+**Judge models** are written `provider:model`:
+
+| Provider | Example | Key |
+| --- | --- | --- |
+| Anthropic | `anthropic:<model-id>` | `ANTHROPIC_API_KEY` |
+| OpenAI or any compatible API | `openai:<model-id>` | `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`) |
+| Ollama (local, free) | `ollama:<model-name>` | none |
+
+Set `EVALPEN_JUDGE` to skip `--judge` every time. Replies are cached in `~/.cache/evalpen`, so re-running the same check costs nothing (`--no-cache` or `EVALPEN_NO_CACHE=1` to disable).
+
+### Calibrate your judge
+
+Give it a JSONL file where each line has a human label and your LLM judge's label:
 
 ```json
 {"id": "case_01", "human": "pass", "judge": "pass"}
@@ -75,11 +145,45 @@ Disagreements (3):
 
 Add `--fail-if-unreliable` to exit with code 1 in CI when kappa is below 0.6.
 
-The same tool is available to your agent through the MCP server:
+### In your agent (MCP)
+
+All tools are available to your agent through the MCP server:
 
 ```bash
-claude mcp add evalpen -- uvx evalpen mcp
+claude mcp add evalpen -e EVALPEN_JUDGE=anthropic:<model-id> -e ANTHROPIC_API_KEY=... -- uvx evalpen mcp
 ```
+
+Then ask: *"Check whether this answer is supported by these documents."*
+
+## Self-host for your team
+
+Companies can run EvalPen inside their own cloud and add it to Claude as a remote MCP connector. Data never leaves the company: EvalPen only talks to the judge model you configure (typically your internal LLM gateway).
+
+```bash
+docker build -t evalpen .
+docker run -p 8000:8000 \
+  -e EVALPEN_AUTH_TOKEN=change-me \
+  -e EVALPEN_JUDGE=openai:<model> \
+  -e OPENAI_BASE_URL=https://llm-gateway.internal/v1 \
+  -e OPENAI_API_KEY=... \
+  -e EVALPEN_LOCK_JUDGE=1 \
+  evalpen
+```
+
+- MCP endpoint: `https://<your-host>/mcp` (put it behind your usual HTTPS load balancer)
+- Health check: `GET /healthz`, open without auth, for load balancers and Kubernetes probes
+- Stateless: run as many replicas as you need, no shared session store
+
+| Variable | Purpose |
+| --- | --- |
+| `EVALPEN_AUTH_TOKEN` | Shared secret. Clients send `Authorization: Bearer <token>`. Required when binding to a network address. |
+| `EVALPEN_ALLOW_NO_AUTH=1` | Skip the token only if a gateway in front already authenticates users (SSO proxy). |
+| `EVALPEN_ALLOWED_HOSTS` | Comma-separated hostnames to accept (DNS-rebinding protection). |
+| `EVALPEN_JUDGE` | Default judge model. |
+| `EVALPEN_LOCK_JUDGE=1` | Callers cannot pick another judge: every evaluation goes through the approved model. |
+| `EVALPEN_CACHE_DIR` | Reply cache location (`/data/cache` in the image; mount a volume to keep it). |
+
+Without Docker: `evalpen mcp --http --host 0.0.0.0 --port 8000` with the same variables.
 
 ## Usage (planned for v0.1)
 
@@ -102,10 +206,11 @@ evalpen compare prompts/v1.txt prompts/v2.txt --cases tests.jsonl
 **From Python**
 
 ```python
-from evalpen import compare, check_faithfulness
+from evalpen import compare, check_faithfulness, get_llm
 
-result = compare(prompt_a, prompt_b, cases="tests.jsonl", judge="claude-haiku")
-claims = check_faithfulness(answer, sources=docs)
+judge = get_llm("anthropic:<model-id>")
+result = compare(prompt_a, prompt_b, cases="tests.jsonl", judge=judge)
+report = check_faithfulness(answer, sources=docs, judge=judge)  # works today
 ```
 
 **In CI (block regressions before merge)**
@@ -133,10 +238,14 @@ All logic lives in the core library. The CLI, MCP server, skill and CI check are
 
 - [x] Core library + CLI + MCP server skeleton
 - [x] `calibrate_judge` + Cohen's kappa (v0.0.1)
-- [ ] `check_faithfulness`
+- [x] `check_faithfulness` + LLM layer (Anthropic, OpenAI-compatible, Ollama) with caching (v0.0.2)
 - [ ] `compare_prompts` with position-bias control and CIs
 - [ ] `create_eval_set`
-- [ ] MCP server, skill, GitHub Action
+- [x] Hosted mode: HTTP transport, bearer auth, health check, Dockerfile (v0.0.3)
+- [x] `align_judge`: automatic rubric improvement checked on a holdout, `evalpen grade` (v0.0.4)
+- [ ] Batch evaluation tool (many answers in one call)
+- [ ] Native AWS Bedrock and Google Vertex judges
+- [ ] Skill, GitHub Action
 - [ ] Demo dataset, GIF, tests
 - [ ] v0.1 release: PyPI + MCP registry
 
