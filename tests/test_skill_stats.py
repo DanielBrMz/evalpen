@@ -36,3 +36,11 @@ def test_wilson_matches(skill, k, n):
 @pytest.mark.parametrize("w,l", [(31, 13), (5, 5), (10, 0), (0, 0)])
 def test_sign_test_matches(skill, w, l):
     assert skill.sign_test(w, l) == pytest.approx(sign_test_p(w, l))
+
+
+def test_kappa_interval_matches(skill):
+    from evalpen.stats import kappa_interval
+
+    human = ["pass"] * 18 + ["fail"] * 6
+    judge = ["pass"] * 16 + ["fail"] * 2 + ["fail"] * 4 + ["pass"] * 2
+    assert skill.kappa_ci(human, judge) == pytest.approx(kappa_interval(human, judge))

@@ -4,7 +4,8 @@ The loop:
   1. Split the human-labeled examples into a TRAIN part and a HOLDOUT part.
   2. Run the judge on all of them and measure agreement (Cohen's kappa).
   3. Show the optimizer the TRAIN disagreements and ask for a better rubric.
-  4. Keep the new rubric only if kappa on the HOLDOUT goes up.
+  4. Keep the new rubric only if kappa on the HOLDOUT goes up, and goes up on most
+     bootstrap resamples of the holdout (a paired test), not just on one lucky draw.
   5. Stop when the holdout kappa reaches the target, or after max_rounds.
 
 The holdout is what keeps this honest: the optimizer never sees those
@@ -22,8 +23,10 @@ from pathlib import Path
 from evalpen.calibrate import CalibrationReport, calibrate_judge
 from evalpen.judge import INVALID, Judge, Verdict
 from evalpen.llm import LLM, LLMError, extract_json
+from evalpen.stats import paired_win_rate
 
 DEFAULT_TARGET_KAPPA = 0.7
+DEFAULT_MIN_WIN_RATE = 0.7
 MIN_HOLDOUT = 6
 MAX_DISAGREEMENTS_SHOWN = 15
 MAX_AGREEMENTS_SHOWN = 5
@@ -68,6 +71,7 @@ class Round:
     holdout_kappa: float
     accepted: bool
     changes: str = ""
+    win_rate: float | None = None  # share of holdout resamples where this rubric beat the previous best
 
 
 @dataclass
@@ -81,6 +85,7 @@ class AlignResult:
     n_train: int = 0
     n_holdout: int = 0
     warning: str = ""
+    min_win_rate: float = DEFAULT_MIN_WIN_RATE
 
     @property
     def best_round(self) -> Round:
@@ -92,8 +97,10 @@ class AlignResult:
 
     def calibration_summary(self) -> dict:
         report = self.holdout_report
+        ci = report.kappa_ci if report else None
         return {
             "holdout_kappa": round(self.best_round.holdout_kappa, 4),
+            "holdout_kappa_ci": [round(ci[0], 4), round(ci[1], 4)] if ci else None,
             "holdout_agreement": round(report.agreement, 4) if report else None,
             "n_train": self.n_train,
             "n_holdout": self.n_holdout,
@@ -110,13 +117,23 @@ class AlignResult:
             f"(target {self.target_kappa:.2f} {verdict}) (judge: {self.judge_name})",
             f"Examples: {self.n_train} to improve the rubric, {self.n_holdout} held out to check it",
         ]
+        if self.holdout_report and self.holdout_report.kappa_ci:
+            lo, hi = self.holdout_report.kappa_ci
+            lines.append(f"Final holdout kappa 95% CI: {lo:.2f} to {hi:.2f}")
         if self.warning:
             lines.append(f"Warning: {self.warning}")
-        lines += ["", "| Round | Train kappa | Holdout kappa | Kept | What changed |", "| --- | --- | --- | --- | --- |"]
+        rule = (f"A rewrite is kept only if it beats the previous best on at least {self.min_win_rate:.0%} "
+                "of holdout resamples (the \"Wins\" column).")
+        lines += [
+            "", rule, "",
+            "| Round | Train kappa | Holdout kappa | Wins | Kept | What changed |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
         for r in self.rounds:
             kept = "yes" if r.accepted else "no"
+            wins = f"{r.win_rate:.0%}" if r.win_rate is not None else "-"
             changes = r.changes.replace("|", "/").replace("\n", " ") or ("starting rubric" if r.number == 0 else "")
-            lines.append(f"| {r.number} | {r.train_kappa:.2f} | {r.holdout_kappa:.2f} | {kept} | {changes} |")
+            lines.append(f"| {r.number} | {r.train_kappa:.2f} | {r.holdout_kappa:.2f} | {wins} | {kept} | {changes} |")
         if self.holdout_report and self.holdout_report.disagreements:
             lines += ["", "Remaining disagreements on the holdout (review these by hand):"]
             for row in self.holdout_report.disagreements[:10]:
@@ -173,9 +190,9 @@ def split(rows: list[dict], holdout_frac: float = 0.3, seed: int = 0) -> tuple[l
 
 # --- the loop -------------------------------------------------------------------
 
-def _score(rows: list[dict], verdicts: list[Verdict]) -> CalibrationReport:
+def _score(rows: list[dict], verdicts: list[Verdict], with_ci: bool = False) -> CalibrationReport:
     labeled = [{"id": r["id"], "human": r["human"], "judge": v.label} for r, v in zip(rows, verdicts)]
-    return calibrate_judge(labeled)
+    return calibrate_judge(labeled, with_ci=with_ci)
 
 
 def _snippet(value) -> str:
@@ -224,6 +241,7 @@ def align_judge(
     max_rounds: int = 3,
     holdout_frac: float = 0.3,
     seed: int = 0,
+    min_win_rate: float = DEFAULT_MIN_WIN_RATE,
 ) -> AlignResult:
     rows = validate_examples(examples)
     unknown = sorted({r["human"] for r in rows} - set(labels))
@@ -244,17 +262,19 @@ def align_judge(
     result = AlignResult(
         best_rubric=rubric, labels=list(labels), judge_name=judge_llm.name,
         target_kappa=target_kappa, n_train=len(train), n_holdout=len(holdout), warning=warning,
+        min_win_rate=min_win_rate,
     )
+    truth = [r["human"] for r in holdout]
 
     def evaluate(current: str):
         judge = Judge(current, labels, judge_llm)
         train_v = judge.judge_all(train)
         hold_v = train_v if holdout is train else judge.judge_all(holdout)
-        return train_v, _score(train, train_v), _score(holdout, hold_v)
+        return train_v, _score(train, train_v), _score(holdout, hold_v), [v.label for v in hold_v]
 
-    train_v, train_rep, hold_rep = evaluate(rubric)
+    train_v, train_rep, hold_rep, hold_labels = evaluate(rubric)
     result.rounds.append(Round(0, rubric, train_rep.kappa, hold_rep.kappa, accepted=True))
-    best = (rubric, train_v, train_rep, hold_rep)
+    best = (rubric, train_v, train_rep, hold_rep, hold_labels)
 
     for number in range(1, max_rounds + 1):
         if best[3].kappa >= target_kappa or not best[2].disagreements:
@@ -264,14 +284,23 @@ def align_judge(
         except LLMError as err:
             result.warning = (result.warning + " " if result.warning else "") + f"optimizer failed: {err}"
             break
-        c_train_v, c_train_rep, c_hold_rep = evaluate(candidate)
-        better = (c_hold_rep.kappa, c_train_rep.kappa) > (best[3].kappa, best[2].kappa)
-        result.rounds.append(
-            Round(number, candidate, c_train_rep.kappa, c_hold_rep.kappa, accepted=better, changes=changes)
-        )
+        c_train_v, c_train_rep, c_hold_rep, c_hold_labels = evaluate(candidate)
+        win_rate = paired_win_rate(truth, best[4], c_hold_labels, seed=seed + number)
+        if c_hold_rep.kappa > best[3].kappa:
+            # Higher on the holdout: keep it only if that holds on most resamples,
+            # so a small holdout cannot crown a rubric that just got lucky.
+            better = win_rate >= min_win_rate
+        else:
+            # Same holdout score: a better train score breaks the tie (nothing to be lucky about).
+            better = c_hold_rep.kappa == best[3].kappa and c_train_rep.kappa > best[2].kappa
+        result.rounds.append(Round(
+            number, candidate, c_train_rep.kappa, c_hold_rep.kappa,
+            accepted=better, changes=changes, win_rate=win_rate,
+        ))
         if better:
-            best = (candidate, c_train_v, c_train_rep, c_hold_rep)
+            best = (candidate, c_train_v, c_train_rep, c_hold_rep, c_hold_labels)
 
     result.best_rubric = best[0]
-    result.holdout_report = best[3]
+    labeled = [{"id": r["id"], "human": r["human"], "judge": lab} for r, lab in zip(holdout, best[4])]
+    result.holdout_report = calibrate_judge(labeled)
     return result

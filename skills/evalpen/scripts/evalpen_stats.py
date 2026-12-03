@@ -9,6 +9,7 @@
 import argparse
 import json
 import math
+import random
 import sys
 from collections import Counter
 
@@ -29,6 +30,22 @@ def kappa(a, b):
     ca, cb = Counter(a), Counter(b)
     p_e = sum(ca[label] * cb[label] for label in ca) / (n * n)
     return p_o, (1.0 if p_e == 1 else (p_o - p_e) / (1 - p_e))
+
+
+def kappa_ci(a, b, level=0.95, n_boot=2000, seed=0):
+    """Bootstrap interval for kappa (same method and seed as the EvalPen library)."""
+    n = len(a)
+    rng = random.Random(seed)
+    idx = range(n)
+    values = []
+    for _ in range(n_boot):
+        pick = [rng.choice(idx) for _ in idx]
+        values.append(kappa([a[i] for i in pick], [b[i] for i in pick])[1])
+    values.sort()
+    tail = (1 - level) / 2
+    lo = values[int(math.floor(tail * (n_boot - 1)))]
+    hi = values[int(math.ceil((1 - tail) * (n_boot - 1)))]
+    return max(-1.0, lo), min(1.0, hi)
 
 
 def reading(k):
@@ -69,10 +86,12 @@ def main():
             sys.exit("error: 'human' and 'judge' must be non-empty lists of the same length")
         p_o, kap = kappa(human, judge)
         lo, hi = wilson(round(p_o * len(human)), len(human))
-        verdict = "reliable" if kap >= 0.6 else "NOT reliable yet"
+        k_lo, k_hi = kappa_ci(human, judge)
+        verdict = ("reliable" if k_lo >= 0.6 else "reliable on average, not proven yet (label more examples)"
+                   if kap >= 0.6 else "NOT reliable yet")
         print(f"Judge calibration on {len(human)} examples: {verdict}")
         print(f"- Raw agreement: {p_o:.0%} (95% CI {lo:.0%}-{hi:.0%})")
-        print(f"- Cohen's kappa: {kap:.2f} ({reading(kap)}), threshold 0.6")
+        print(f"- Cohen's kappa: {kap:.2f} ({reading(kap)}), 95% CI {k_lo:.2f} to {k_hi:.2f}, threshold 0.6")
         for idx, (h, j) in enumerate(zip(human, judge), start=1):
             if h != j:
                 print(f"- disagreement on item {idx}: human={h}, judge={j}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import Counter
 from collections.abc import Hashable, Sequence
 
@@ -46,6 +47,62 @@ def wilson_interval(successes: int, total: int, z: float = 1.96) -> tuple[float,
     centre = (p + z * z / (2 * total)) / denom
     half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / denom
     return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def kappa_interval(
+    a: Sequence[Hashable],
+    b: Sequence[Hashable],
+    level: float = 0.95,
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Bootstrap confidence interval for Cohen's kappa (percentile method).
+
+    Resamples the items with replacement and recomputes kappa each time.
+    Deterministic for a given seed. On small label sets the interval is wide:
+    that is the point, it tells you when you need more labels.
+    """
+    _check_pairs(a, b)
+    n = len(a)
+    rng = random.Random(seed)
+    idx = range(n)
+    values = []
+    for _ in range(n_boot):
+        pick = [rng.choice(idx) for _ in idx]
+        values.append(cohen_kappa([a[i] for i in pick], [b[i] for i in pick]))
+    values.sort()
+    tail = (1 - level) / 2
+    lo = values[math.floor(tail * (n_boot - 1))]
+    hi = values[math.ceil((1 - tail) * (n_boot - 1))]
+    return max(-1.0, lo), min(1.0, hi)
+
+
+def paired_win_rate(
+    truth: Sequence[Hashable],
+    a: Sequence[Hashable],
+    b: Sequence[Hashable],
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> float:
+    """Share of bootstrap resamples where rater b agrees with `truth` better than rater a.
+
+    Both raters are scored on the SAME resampled items (a paired comparison), so
+    noise that hits both equally cancels out. Ties count as half a win.
+    0.5 means "no evidence either way"; close to 1 means b is reliably better.
+    """
+    _check_pairs(truth, a)
+    _check_pairs(truth, b)
+    n = len(truth)
+    rng = random.Random(seed)
+    idx = range(n)
+    wins = 0.0
+    for _ in range(n_boot):
+        pick = [rng.choice(idx) for _ in idx]
+        t = [truth[i] for i in pick]
+        ka = cohen_kappa(t, [a[i] for i in pick])
+        kb = cohen_kappa(t, [b[i] for i in pick])
+        wins += 1.0 if kb > ka else 0.5 if kb == ka else 0.0
+    return wins / n_boot
 
 
 def interpret_kappa(kappa: float) -> str:

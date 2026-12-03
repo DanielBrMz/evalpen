@@ -27,6 +27,8 @@ EvalPen makes evaluation a one-sentence ask, and every report states how reliabl
 | `check_faithfulness` | Splits an answer into atomic claims and checks each against the source documents | available |
 | `calibrate_judge` | Measures judge vs. human agreement (raw agreement, Cohen's kappa, disagreements) | available |
 | `create_eval_set` | Builds a varied test set from your logs (no LLM) or from a description of the app | available |
+| `check_judge_consistency` | Runs the judge several times on the same items (cache off): does it agree with itself? | new in 0.2 |
+| `recheck_judge` | Is a saved judge still calibrated on freshly labeled cases, with the same model version? | new in 0.2 |
 
 ## How it works
 
@@ -55,7 +57,7 @@ uvx evalpen eval-set --describe "Support chatbot for a home internet provider" -
 
 ### Align your judge with your own labels
 
-Label 20 to 50 examples by hand, write a first rubric, and let EvalPen improve it until the LLM judge agrees with you. Part of your examples is held out and never shown to the rewriting step, so a rubric that just memorizes your cases is rejected.
+Label 20 to 50 examples by hand, write a first rubric, and let EvalPen improve it until the LLM judge agrees with you. Part of your examples is held out and never shown to the rewriting step, so a rubric that just memorizes your cases is rejected. And a rewrite is kept only if it beats the previous rubric on at least 70% of bootstrap resamples of that holdout (`--min-wins`), so a small holdout cannot crown a rubric that just got lucky.
 
 ```bash
 uvx evalpen align labels.jsonl \
@@ -67,10 +69,11 @@ uvx evalpen align labels.jsonl \
 ```
 Judge alignment: holdout kappa 0.31 -> **0.78** (target 0.70 reached)
 Examples: 21 to improve the rubric, 9 held out to check it
+Final holdout kappa 95% CI: 0.41 to 1.00
 
-| Round | Train kappa | Holdout kappa | Kept | What changed |
-| 0 | 0.35 | 0.31 | yes | starting rubric |
-| 1 | 0.72 | 0.78 | yes | Hedged answers now fail; partial refunds count as helpful. |
+| Round | Train kappa | Holdout kappa | Wins | Kept | What changed |
+| 0 | 0.35 | 0.31 | - | yes | starting rubric |
+| 1 | 0.72 | 0.78 | 94% | yes | Hedged answers now fail; partial refunds count as helpful. |
 
 Saved the calibrated judge to judge.json
 ```
@@ -159,18 +162,41 @@ uvx evalpen calibrate examples/judge_vs_human.jsonl
 ```
 
 ```
-Judge calibration on 20 examples: **reliable**
+Judge calibration on 20 examples: **reliable on average, not proven yet**
 
 - Raw agreement: 85% (95% CI 64%–95%)
-- Cohen's kappa: 0.69 (substantial)
+- Cohen's kappa: 0.69 (substantial), 95% CI 0.34 to 1.00
 - Threshold used: kappa >= 0.6
+- The interval goes below 0.6: label more examples before trusting this judge (the more one label dominates, the more you need).
 
 Disagreements (3):
 - case_05: human='fail', judge='pass'
 ...
 ```
 
-Add `--fail-if-unreliable` to exit with code 1 in CI when kappa is below 0.6.
+Kappa comes with a bootstrap 95% interval: 20 labels are enough to see a trend, not to prove a judge. Add `--fail-if-unreliable` to exit with code 1 in CI when kappa is below 0.6, and `--require-proof` to also fail when the interval dips below it.
+
+**The human ceiling.** Two people on the same team often disagree. Add a second human's label as `human2` on some lines and the report shows the human-vs-human kappa: a judge cannot be expected to beat it. Or compare any two columns directly: `evalpen calibrate labels.jsonl --fields human,human2`.
+
+### Does the judge agree with itself?
+
+Run it before calibrating. If the judge says "pass" one time and "fail" the next on the same case, part of its disagreement with a human is noise, and aligning the rubric would fit that noise.
+
+```bash
+uvx evalpen consistency items.jsonl --judge-file judge.json --runs 3 --out stable.jsonl
+```
+
+The cache is turned off for these runs (a cached judge always looks perfectly consistent). The report lists the unstable items; `--out` keeps only the stable ones, to align on clear cases.
+
+### Is the judge still calibrated?
+
+Inputs drift and models get upgraded. Label a fresh batch of recent cases, then:
+
+```bash
+uvx evalpen recheck new_labels.jsonl --judge-file judge.json
+```
+
+It exits with code 1 when kappa is below 0.6, when the whole 95% interval of the new kappa is below the saved one (a real drop, not a noisy small batch), or when the API now reports a different model version than when the judge was saved. `judge.json` records the exact model version, the temperature (always 0) and the EvalPen version.
 
 ### In your agent (MCP)
 
@@ -276,6 +302,7 @@ All logic lives in the core library. The CLI, MCP server, skill and CI check are
 - [x] Hosted mode: HTTP transport, bearer auth, health check, Dockerfile (v0.0.3)
 - [x] `align_judge`: automatic rubric improvement checked on a holdout, `evalpen grade` (v0.0.4)
 - [x] `compare_prompts`: order-swapped pairwise judging, Wilson CI, sign test, `--fail-if-worse` (v0.0.5)
+- [x] v0.2, how far can the numbers be trusted: kappa confidence interval, human-vs-human ceiling, judge self-consistency, `recheck` on fresh labels, model version tracking, rubric rewrites kept only if they win on most holdout resamples
 - [ ] Batch evaluation tool (many answers in one call)
 - [ ] Native AWS Bedrock and Google Vertex judges
 - [ ] GitHub Action

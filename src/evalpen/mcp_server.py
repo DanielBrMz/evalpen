@@ -34,8 +34,12 @@ from evalpen.compare import DEFAULT_CRITERIA
 from evalpen.compare import compare_prompts as _compare_prompts
 from evalpen.eval_set import EvalSetSummary, from_description, from_logs
 from evalpen.calibrate import calibrate_judge_file
+from evalpen.consistency import DEFAULT_RUNS
+from evalpen.consistency import check_consistency as _check_consistency
 from evalpen.faithfulness import check_faithfulness as _check_faithfulness
+from evalpen.judge import Judge
 from evalpen.llm import LLMError, get_llm
+from evalpen.recheck import recheck_judge as _recheck_judge
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 PUBLIC_PATHS = {"/healthz"}
@@ -49,7 +53,9 @@ mcp = MCPServer(
         "to check whether an LLM judge agrees with human labels, align_judge to "
         "improve a judge's rubric until it does, and compare_prompts to check whether "
         "a prompt or model change is really an improvement. Use create_eval_set first "
-        "when there is no test set yet."
+        "when there is no test set yet. Before trusting a judge, check_judge_consistency "
+        "shows whether it agrees with itself; later, recheck_judge tells whether a saved "
+        "judge is still calibrated on freshly labeled cases."
     ),
 )
 
@@ -233,6 +239,70 @@ def create_eval_set(
             return "Error: give either logs or a description"
         body = "\n".join(json.dumps(c, ensure_ascii=False) for c in cases)
         return f"{EvalSetSummary(cases).to_markdown()}\n\nCases (JSONL):\n```jsonl\n{body}\n```"
+    except (LLMError, ValueError) as err:
+        return f"Error: {err}"
+
+
+@mcp.tool()
+def check_judge_consistency(
+    items: list[dict],
+    rubric: str,
+    labels: list[str],
+    judge: str | None = None,
+    runs: int = DEFAULT_RUNS,
+) -> str:
+    """Run an LLM judge several times on the same items: does it agree with itself?
+
+    Use it before calibrate_judge or align_judge. If the judge changes its label
+    from one run to the next, part of its disagreement with a human is noise, and
+    a rubric rewrite could fit that noise. The cache is off for these runs.
+    Cost: runs x items calls to the judge.
+
+    Args:
+        items: Items to judge, each with "output" and optionally "id", "input", "context".
+        rubric: The judge's rubric.
+        labels: The allowed labels, e.g. ["pass", "fail"].
+        judge: Judge model as "provider:model". Defaults to the server's EVALPEN_JUDGE.
+        runs: How many times to judge each item (default 3).
+
+    Returns a Markdown report: share of items with the same label every run, kappa
+    between runs, and the unstable items to review.
+    """
+    try:
+        if not all(isinstance(it, dict) and "output" in it for it in items):
+            return "Error: every item needs an 'output' field"
+        j = Judge(rubric, labels, get_llm(_judge_spec(judge)))
+        return _check_consistency(j, items, runs).to_markdown()
+    except (LLMError, ValueError) as err:
+        return f"Error: {err}"
+
+
+@mcp.tool()
+def recheck_judge(
+    examples: list[dict],
+    rubric: str,
+    labels: list[str],
+    saved_kappa: float | None = None,
+    judge: str | None = None,
+) -> str:
+    """Check whether a calibrated judge is still calibrated, on freshly labeled cases.
+
+    Real inputs drift and models get upgraded. Label a new batch of recent cases by
+    hand, then recheck: the judge grades them and its kappa is compared with the one
+    it had when it was calibrated. A drop is flagged only when the whole 95% interval
+    of the new kappa is below the saved one, so a small batch does not raise false alarms.
+
+    Args:
+        examples: NEW labeled examples, each with "output", "human" and optionally "id", "input", "context".
+        rubric: The calibrated rubric (from align_judge or judge.json).
+        labels: The allowed labels.
+        saved_kappa: The kappa the judge had when it was calibrated (holdout kappa).
+        judge: Judge model as "provider:model". Defaults to the server's EVALPEN_JUDGE.
+    """
+    try:
+        meta = {"calibration": {"holdout_kappa": saved_kappa}} if saved_kappa is not None else {}
+        j = Judge(rubric, labels, get_llm(_judge_spec(judge)), meta=meta)
+        return _recheck_judge(j, examples).to_markdown()
     except (LLMError, ValueError) as err:
         return f"Error: {err}"
 

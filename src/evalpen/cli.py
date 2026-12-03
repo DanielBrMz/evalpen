@@ -10,11 +10,13 @@ from collections import Counter
 from evalpen import __version__
 from evalpen.align import DEFAULT_TARGET_KAPPA, align_judge, load_examples
 from evalpen.calibrate import calibrate_judge_file
+from evalpen.consistency import DEFAULT_RUNS, check_consistency, drop_unstable
 from evalpen.compare import DEFAULT_CRITERIA, compare_prompts, load_cases
 from evalpen.eval_set import EvalSetSummary, from_description, from_logs, read_jsonl, write_jsonl
 from evalpen.faithfulness import check_faithfulness, read_text_arg
 from evalpen.judge import Judge, read_rubric
 from evalpen.llm import LLMError, get_llm
+from evalpen.recheck import recheck_judge
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,6 +34,40 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit with code 1 if the judge is not reliable (for CI).",
     )
+    cal.add_argument(
+        "--require-proof",
+        action="store_true",
+        help="With --fail-if-unreliable: also fail when kappa is high on average but its "
+        "95%% interval dips below 0.6 (too few labels to be sure).",
+    )
+    cal.add_argument(
+        "--fields",
+        default="human,judge",
+        help="The two columns to compare (default human,judge). Use human,human2 to measure "
+        "how much two humans agree: the ceiling for any judge.",
+    )
+
+    con = sub.add_parser(
+        "consistency",
+        help="Run the judge several times on the same items: does it agree with itself?",
+    )
+    con.add_argument("file", help="JSONL items: output, and optionally id, input, context, human.")
+    con.add_argument("--judge-file", help="A judge saved by `evalpen align` (rubric, labels, model).")
+    con.add_argument("--rubric", help="Rubric (file path or text), if no --judge-file.")
+    con.add_argument("--labels", help="Allowed labels, comma-separated, if no --judge-file.")
+    con.add_argument("--judge", help="Judge model as provider:model. Defaults to the judge file, then EVALPEN_JUDGE.")
+    con.add_argument("--runs", type=int, default=DEFAULT_RUNS, help=f"Runs per item (default {DEFAULT_RUNS}).")
+    con.add_argument("--out", help="Write the items that never changed label here (JSONL), to align on clear cases.")
+    con.add_argument("--fail-below", type=float, metavar="SHARE",
+                     help="Exit with code 1 if the share of stable items is below SHARE (0 to 1).")
+
+    rc = sub.add_parser(
+        "recheck",
+        help="Is a saved judge still calibrated? Grade freshly labeled examples and compare.",
+    )
+    rc.add_argument("file", help="JSONL of NEW labeled examples: output, human, optionally id, input, context.")
+    rc.add_argument("--judge-file", default="judge.json", help="Judge saved by `evalpen align`.")
+    rc.add_argument("--judge", help="Use another model than the one saved in the judge file.")
 
     faith = sub.add_parser(
         "faithfulness",
@@ -65,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     al.add_argument("--optimizer", help="Model that rewrites the rubric. Defaults to the judge model.")
     al.add_argument("--target", type=float, default=DEFAULT_TARGET_KAPPA, help="Target holdout kappa (default 0.7).")
     al.add_argument("--rounds", type=int, default=3, help="Maximum improvement rounds (default 3).")
+    al.add_argument("--min-wins", type=float, default=0.7,
+                    help="Keep a rewrite only if it beats the previous best on at least this share "
+                    "of holdout resamples (default 0.7). Lower it to accept smaller gains.")
     al.add_argument("--out", default="judge.json", help="Where to save the calibrated judge (default judge.json).")
 
     gr = sub.add_parser("grade", help="Label new outputs with a saved, calibrated judge.")
@@ -112,14 +151,51 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "calibrate":
         try:
-            report = calibrate_judge_file(args.file)
+            fields = tuple(x.strip() for x in args.fields.split(","))
+            if len(fields) != 2 or not all(fields):
+                raise ValueError("--fields needs exactly two column names, e.g. human,judge")
+            report = calibrate_judge_file(args.file, fields)
         except (OSError, ValueError) as err:
             print(f"error: {err}", file=sys.stderr)
             return 2
         print(report.to_markdown())
-        if args.fail_if_unreliable and not report.reliable:
+        failed = not report.reliable or (args.require_proof and not report.proven)
+        return 1 if args.fail_if_unreliable and failed else 0
+
+    if args.command == "consistency":
+        try:
+            if args.judge_file:
+                judge = Judge.load(args.judge_file, llm=get_llm(args.judge) if args.judge else None)
+            else:
+                if not args.rubric or not args.labels:
+                    raise ValueError("give --judge-file, or both --rubric and --labels")
+                labels = [x.strip() for x in args.labels.split(",") if x.strip()]
+                judge = Judge(read_rubric(args.rubric), labels, get_llm(args.judge))
+            items = _read_items(args.file)
+            report = check_consistency(judge, items, args.runs)
+            if args.out:
+                with open(args.out, "w", encoding="utf-8") as f:
+                    for row in drop_unstable(items, report):
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(report.to_markdown())
+        if args.out:
+            print(f"\nWrote the {len(items) - len(report.unstable)} stable items to {args.out}")
+        if args.fail_below is not None and report.stability < args.fail_below:
             return 1
         return 0
+
+    if args.command == "recheck":
+        try:
+            judge = Judge.load(args.judge_file, llm=get_llm(args.judge) if args.judge else None)
+            report = recheck_judge(judge, load_examples(args.file))
+        except (OSError, LLMError, ValueError) as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(report.to_markdown())
+        return 0 if report.ok else 1
 
     if args.command == "faithfulness":
         try:
@@ -145,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             result = align_judge(
                 load_examples(args.file), read_rubric(args.rubric), labels, judge_llm,
                 optimizer, target_kappa=args.target, max_rounds=args.rounds,
+                min_win_rate=args.min_wins,
             )
             Judge(result.best_rubric, labels, judge_llm).save(args.out, result.calibration_summary())
         except (OSError, LLMError, ValueError) as err:
@@ -157,14 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "grade":
         try:
             judge = Judge.load(args.judge_file, llm=get_llm(args.judge) if args.judge else None)
-            items = []
-            with open(args.file, encoding="utf-8") as f:
-                for i, line in enumerate(f, start=1):
-                    if line.strip():
-                        item = json.loads(line)
-                        if "output" not in item:
-                            raise ValueError(f"line {i}: missing 'output'")
-                        items.append(item)
+            items = _read_items(args.file)
             verdicts = judge.judge_all(items)
         except (OSError, LLMError, ValueError) as err:
             print(f"error: {err}", file=sys.stderr)
@@ -233,6 +303,21 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.print_help()
     return 0
+
+
+def _read_items(path: str) -> list[dict]:
+    """JSONL items to judge: each needs an 'output'."""
+    items = []
+    with open(path, encoding="utf-8") as f:
+        for i, line in enumerate(f, start=1):
+            if line.strip():
+                item = json.loads(line)
+                if "output" not in item:
+                    raise ValueError(f"line {i}: missing 'output'")
+                items.append(item)
+    if not items:
+        raise ValueError(f"no items in {path}")
+    return items
 
 
 if __name__ == "__main__":
