@@ -20,11 +20,12 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
 DEFAULT_MAX_TOKENS = 4096
+TEMPERATURE = 0  # every call, judge and optimizer alike: runs stay comparable
 RETRY_STATUSES = {429, 500, 502, 503, 529}
 
 
@@ -50,6 +51,9 @@ class HTTPLLM:
     timeout: float = 120.0
     retries: int = 2
     use_cache: bool = True
+    # The exact model version the API reported (an alias like "...-latest" resolves
+    # to a dated snapshot). Saved with calibrated judges so a silent upgrade shows.
+    resolved_model: str | None = field(default=None, init=False, compare=False)
 
     @property
     def name(self) -> str:
@@ -60,10 +64,13 @@ class HTTPLLM:
         if self.use_cache:
             cached = _cache_get(key)
             if cached is not None:
-                return cached
+                text, model = cached
+                if model:
+                    self.resolved_model = model
+                return text
         text = self._call(prompt, system)
         if self.use_cache:
-            _cache_put(key, text)
+            _cache_put(key, text, self.resolved_model)
         return text
 
     def _call(self, prompt: str, system: str | None) -> str:
@@ -76,12 +83,13 @@ class HTTPLLM:
             body: dict[str, Any] = {
                 "model": self.model,
                 "max_tokens": self.max_tokens,
-                "temperature": 0,
+                "temperature": TEMPERATURE,
                 "messages": [{"role": "user", "content": prompt}],
             }
             if system:
                 body["system"] = system
             data = self._post(url, headers, body)
+            self._note_model(data)
             parts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
             return "".join(parts)
 
@@ -90,12 +98,18 @@ class HTTPLLM:
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
-        body = {"model": self.model, "messages": messages, "temperature": 0}
+        body = {"model": self.model, "messages": messages, "temperature": TEMPERATURE}
         data = self._post(url, headers, body)
+        self._note_model(data)
         try:
             return data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError) as err:
             raise LLMError(f"unexpected response from {self.name}: {data}") from err
+
+    def _note_model(self, data: dict) -> None:
+        model = data.get("model") if isinstance(data, dict) else None
+        if isinstance(model, str) and model:
+            self.resolved_model = model
 
     def _post(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict:
         payload = json.dumps(body).encode("utf-8")
@@ -181,6 +195,17 @@ def extract_json(text: str) -> Any:
     raise LLMError(f"could not find JSON in model reply: {text[:300]!r}")
 
 
+def without_cache(llm: LLM) -> LLM:
+    """The same model with the disk cache turned off, to see its real run-to-run variation.
+
+    A cached judge returns the same reply every time, so it always looks perfectly
+    consistent. Objects without a cache (test doubles) are returned unchanged.
+    """
+    if isinstance(llm, HTTPLLM):
+        return replace(llm, use_cache=False)
+    return llm
+
+
 # --- disk cache -------------------------------------------------------------
 
 def _cache_dir() -> Path:
@@ -195,18 +220,19 @@ def _cache_key(name: str, system: str | None, prompt: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _cache_get(key: str) -> str | None:
+def _cache_get(key: str) -> tuple[str, str | None] | None:
     path = _cache_dir() / f"{key}.json"
     try:
-        return json.loads(path.read_text(encoding="utf-8"))["text"]
-    except (OSError, ValueError, KeyError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data["text"], data.get("model")
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def _cache_put(key: str, text: str) -> None:
+def _cache_put(key: str, text: str, model: str | None = None) -> None:
     try:
         d = _cache_dir()
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{key}.json").write_text(json.dumps({"text": text}), encoding="utf-8")
+        (d / f"{key}.json").write_text(json.dumps({"text": text, "model": model}), encoding="utf-8")
     except OSError:
         pass  # the cache is a convenience, never a failure

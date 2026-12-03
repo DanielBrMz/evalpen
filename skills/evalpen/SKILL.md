@@ -57,8 +57,12 @@ Input: examples, each with a human label and a judge label.
 
 1. Put the two label lists in a JSON file: `{"human": [...], "judge": [...]}`.
 2. Run `python scripts/evalpen_stats.py kappa labels.json`.
-3. Report raw agreement with its interval, Cohen's kappa with its reading,
-   and the verdict: reliable if kappa >= 0.6. List every disagreement.
+3. Report raw agreement with its interval, Cohen's kappa with its reading and
+   its 95% interval, and the verdict: reliable if kappa >= 0.6, proven only if
+   the low end of the interval is >= 0.6 too. List every disagreement.
+4. Before trusting the judge, label a few borderline items twice in separate
+   passes (without looking at your first answer). Items where your two labels
+   differ are noise for this rubric: tighten the rubric or leave them out.
 
 ## 4. Improve a judge rubric (alignment)
 

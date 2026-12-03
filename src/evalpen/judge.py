@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from evalpen.llm import LLM, LLMError, extract_json, get_llm
+from evalpen._version import __version__
+from evalpen.llm import LLM, TEMPERATURE, LLMError, extract_json, get_llm
 
 INVALID = "<invalid>"  # the judge replied with something that is not an allowed label
 MAX_FIELD_CHARS = 6000
@@ -95,6 +96,9 @@ class Judge:
         data = {
             "evalpen_judge": 1,
             "model": self.llm.name,
+            "model_version": getattr(self.llm, "resolved_model", None),
+            "temperature": TEMPERATURE,
+            "evalpen_version": __version__,
             "labels": self.labels,
             "rubric": self.rubric,
             "saved": datetime.now(timezone.utc).date().isoformat(),
