@@ -304,3 +304,32 @@ def test_judge_file_records_version_and_temperature(tmp_path):
     assert data["model_version"] == "m-2026"
     assert data["temperature"] == 0
     assert data["evalpen_version"] == __version__
+
+
+def test_recheck_sees_a_model_upgrade_behind_the_cache(tmp_path, monkeypatch):
+    """Rechecking cases the judge already graded must not be answered from the cache:
+    the cached replies carry the old model version and the old labels, so a silent
+    upgrade of the alias would look like "same model, still calibrated"."""
+    monkeypatch.setenv("EVALPEN_CACHE_DIR", str(tmp_path))
+    human = ["pass", "fail"] * 30
+    examples, answers = labeled(human, human)
+
+    def api(version):
+        def post(self, url, headers, body):
+            label = answers[_output(body["messages"][-1]["content"])]
+            content = json.dumps({"label": label, "reason": "r"})
+            return {"model": version, "choices": [{"message": {"content": content}}]}
+        return post
+
+    # grading with the old snapshot fills the cache
+    monkeypatch.setattr(HTTPLLM, "_post", api("judge-2026-06-01"))
+    old = Judge("r", ["pass", "fail"], HTTPLLM("openai", "judge-latest", "k", "http://x"))
+    old.judge_all(examples)
+
+    # the alias now points to a new snapshot
+    monkeypatch.setattr(HTTPLLM, "_post", api("judge-2026-12-01"))
+    judge = Judge("r", ["pass", "fail"], HTTPLLM("openai", "judge-latest", "k", "http://x"),
+                  meta={"calibration": {"holdout_kappa": 0.9}, "model_version": "judge-2026-06-01"})
+    report = recheck_judge(judge, examples)
+    assert report.model_version == "judge-2026-12-01"
+    assert report.model_changed

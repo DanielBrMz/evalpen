@@ -196,7 +196,7 @@ Inputs drift and models get upgraded. Label a fresh batch of recent cases, then:
 uvx evalpen recheck new_labels.jsonl --judge-file judge.json
 ```
 
-It exits with code 1 when kappa is below 0.6, when the whole 95% interval of the new kappa is below the saved one (a real drop, not a noisy small batch), or when the API now reports a different model version than when the judge was saved. `judge.json` records the exact model version, the temperature (always 0) and the EvalPen version.
+It exits with code 1 when kappa is below 0.6, when the whole 95% interval of the new kappa is below the saved one (a real drop, not a noisy small batch), or when the API now reports a different model version than when the judge was saved. `judge.json` records the exact model version, the temperature (always 0) and the EvalPen version. The cache is off for a recheck, so cases graded before are sent to the model again instead of returning the old reply and the old version.
 
 ### In your agent (MCP)
 

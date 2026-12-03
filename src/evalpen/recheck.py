@@ -14,11 +14,12 @@ The judge is flagged when
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from evalpen.align import validate_examples
 from evalpen.calibrate import CalibrationReport, calibrate_judge
 from evalpen.judge import Judge
+from evalpen.llm import without_cache
 
 
 @dataclass
@@ -74,7 +75,10 @@ class RecheckReport:
 def recheck_judge(judge: Judge, examples: list[dict]) -> RecheckReport:
     """Grade freshly labeled examples with a saved judge and compare with its saved calibration."""
     rows = validate_examples(examples)
-    verdicts = judge.judge_all(rows)
+    # Cache off: these cases may already be cached from earlier runs, and a cached reply
+    # carries the old label and the old model version, which would hide a silent upgrade.
+    fresh = replace(judge, llm=without_cache(judge.llm))
+    verdicts = fresh.judge_all(rows)
     labeled = [{**r, "judge": v.label} for r, v in zip(rows, verdicts)]
     current = calibrate_judge(labeled)
     saved = judge.meta.get("calibration") or {}
@@ -85,5 +89,5 @@ def recheck_judge(judge: Judge, examples: list[dict]) -> RecheckReport:
         saved_kappa=float(saved_kappa) if saved_kappa is not None else None,
         saved_on=judge.meta.get("saved"),
         saved_model_version=judge.meta.get("model_version"),
-        model_version=getattr(judge.llm, "resolved_model", None),
+        model_version=getattr(fresh.llm, "resolved_model", None),
     )
